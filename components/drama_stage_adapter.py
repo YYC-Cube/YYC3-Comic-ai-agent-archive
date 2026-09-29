@@ -232,11 +232,16 @@ class ComfyUIClient:
 
     def _workflow(self, prompt: str, negative: str, width: int = 1024,
                   height: int = 1024, seed: int = None,
-                  ref_image: str = None) -> dict:
+                  ref_image: str = None, lora: str | None = None,
+                  ipa_weight: float = 0.85) -> dict:
         """标准 SD API 最小工作流（真实 ComfyUI 可直接执行）
 
         :param ref_image: IPAdapter 参考图文件名（须位于 ComfyUI/input/）；
                           提供时启用 PLUS FACE 人脸身份锚定（IPAdapterUnifiedLoader）
+        :param lora: LoRA 文件名（ComfyUI/models/loras/ 内；提供时插入 LoraLoader，
+                     model/clip 全链注入——M3 二轮 combo 实证 w=0.15 最优）
+        :param ipa_weight: IPAdapter 权重（默认 0.85 历史口径；combo 实证 0.85 为
+                           负交互区，LoRA 组合时生产口径取 0.15）
         """
         sampler = {"class_type": "KSampler", "inputs": {
             "seed": seed if seed is not None else int(time.time()) % (2 ** 31),
@@ -258,25 +263,37 @@ class ComfyUIClient:
             "9": {"class_type": "SaveImage", "inputs": {
                 "images": ["8", 0], "filename_prefix": "yyc3/shot"}},
         }
+        if lora:
+            # LoRA 全链注入（KSampler 与 CLIP 编码均生效；combo 生产配置第一杠杆）
+            wf["13"] = {"class_type": "LoraLoader", "inputs": {
+                "lora_name": lora, "strength_model": 1.0, "strength_clip": 1.0,
+                "model": ["4", 0], "clip": ["4", 1]}}
+            wf["6"]["inputs"]["clip"] = ["13", 1]
+            wf["7"]["inputs"]["clip"] = ["13", 1]
+            sampler["inputs"]["model"] = ["13", 0]
         if ref_image:
             # IPAdapter Plus：身份锚定（PLUS FACE 预设，无需训练即可复用角色面部特征）
+            ipa_model_src = ["13", 0] if lora else ["4", 0]
             wf["10"] = {"class_type": "IPAdapterUnifiedLoader", "inputs": {
-                "model": ["4", 0], "preset": "PLUS FACE (portraits)"}}
+                "model": ipa_model_src, "preset": "PLUS FACE (portraits)"}}
             wf["11"] = {"class_type": "LoadImage", "inputs": {"image": ref_image}}
             wf["12"] = {"class_type": "IPAdapter", "inputs": {
                 "model": ["10", 0], "ipadapter": ["10", 1], "image": ["11", 0],
-                "weight": 0.85, "start_at": 0.0, "end_at": 0.9,
+                "weight": ipa_weight, "start_at": 0.0, "end_at": 0.9,
                 "weight_type": "standard"}}
             wf["3"]["inputs"]["model"] = ["12", 0]
         return wf
 
     def generate_image(self, prompt: str, out_path: str,
                        negative: str = "", width: int = 1024, height: int = 1024,
-                       seed: int = None, ref_image: str = None) -> dict:
+                       seed: int = None, ref_image: str = None,
+                       lora: str | None = None, ipa_weight: float = 0.85) -> dict:
         """提交文生图任务并轮询取回产物（bytes 落 out_path）
 
         :param seed: 固定种子（身份锁定重生成用）；缺省按时间随机
         :param ref_image: IPAdapter 参考图文件名（ComfyUI/input/ 内；身份锚定）
+        :param lora: LoRA 文件名（ComfyUI/models/loras/ 内；combo 生产配置）
+        :param ipa_weight: IPAdapter 权重（combo 实证 LoRA 组合时 0.15 最优）
         """
         import json as _json
         import urllib.parse as _parse
@@ -290,7 +307,8 @@ class ComfyUIClient:
 
         client_id = _uuid.uuid4().hex
         body = _json.dumps({"prompt": self._workflow(prompt, negative, width, height,
-                                                     seed, ref_image),
+                                                     seed, ref_image, lora,
+                                                     ipa_weight),
                             "client_id": client_id}).encode()
         req = _rq.Request(f"{self.base}/prompt", data=body,
                           headers={"Content-Type": "application/json"})
@@ -415,12 +433,15 @@ class DramaToolGateway:
 
     def text_to_image(self, prompt: str, ref_assets: list = None,
                       out_path: str = None, seed: int = None,
-                      ref_image: str = None) -> dict:
+                      ref_image: str = None, lora: str | None = None,
+                      ipa_weight: float = 0.85) -> dict:
         """文生图（关键帧生成；ComfyUI/SDXL，经网关标签路由 preview/quality）
 
         :param out_path: 产物落盘路径（缺省 /tmp/yyc3_t2i_<ts>.png）
         :param seed: 固定种子（身份锁定重生成；缺省随机）
         :param ref_image: IPAdapter 参考图文件名（ComfyUI/input/ 内；身份锚定）
+        :param lora: LoRA 文件名（ComfyUI/models/loras/ 内；combo 生产配置透传）
+        :param ipa_weight: IPAdapter 权重（combo 实证 LoRA 组合时 0.15 最优）
         :return: {"status": "ok|stub|stub_fallback", "image_path"(ok 时), ...}
         """
         base = {"task_type": "text_to_image",
@@ -430,7 +451,8 @@ class DramaToolGateway:
                 if not out_path:
                     out_path = f"/tmp/yyc3_t2i_{int(time.time() * 1000)}.png"
                 result = self.comfy.generate_image(prompt, out_path, seed=seed,
-                                                   ref_image=ref_image)
+                                                   ref_image=ref_image, lora=lora,
+                                                   ipa_weight=ipa_weight)
                 result.update(base)
                 return result
             except Exception as e:  # noqa: BLE001  生成失败回落桩（永不断流）
