@@ -168,7 +168,7 @@ class H3VisionClient:
         if not self.enabled:
             raise RuntimeError("H3_AGENT_GATEWAY 未配置")
         trace_id = f"trace-{time.strftime('%Y%m%d')}-{_uuid.uuid4().hex[:8]}"
-        payload = {"batch": str(batch), "seeds": str(seeds)}
+        payload: dict = {"batch": str(batch), "seeds": str(seeds)}
         if prompt_file:
             payload["prompt_file"] = prompt_file
         if variant in ("nf4", "pruned"):
@@ -178,7 +178,7 @@ class H3VisionClient:
         body = _json.dumps({"task_type": "generate_single",
                             "payload": payload}).encode()
         resp = self._call(
-            "/api/tasks", data=body,
+            "/api/tasks", body=body,
             headers={"Content-Type": "application/json",
                      "X-Claim-Token": self._claim(trace_id, "generate_single")})
         return _json.loads(resp.decode())
@@ -231,8 +231,8 @@ class ComfyUIClient:
                 raise PermissionError(f"SSRF 防护：解析地址 {ip} 不可用（链路本地/组播/保留段）")
 
     def _workflow(self, prompt: str, negative: str, width: int = 1024,
-                  height: int = 1024, seed: int = None,
-                  ref_image: str = None, lora: str | None = None,
+                  height: int = 1024, seed: int | None = None,
+                  ref_image: str | None = None, lora: str | None = None,
                   ipa_weight: float = 0.85) -> dict:
         """标准 SD API 最小工作流（真实 ComfyUI 可直接执行）
 
@@ -286,7 +286,7 @@ class ComfyUIClient:
 
     def generate_image(self, prompt: str, out_path: str,
                        negative: str = "", width: int = 1024, height: int = 1024,
-                       seed: int = None, ref_image: str = None,
+                       seed: int | None = None, ref_image: str | None = None,
                        lora: str | None = None, ipa_weight: float = 0.85) -> dict:
         """提交文生图任务并轮询取回产物（bytes 落 out_path）
 
@@ -414,7 +414,7 @@ class DramaToolGateway:
         self.tts_client = TTSClient()
 
     def tts(self, text: str, voice_id: str = "default",
-            out_path: str = None) -> dict:
+            out_path: str | None = None) -> dict:
         """TTS 配音（M4；独立 TTS 服务 OpenAI 兼容端点，未配置回落 stub）"""
         base = {"task_type": "tts", "chars": len(text), "voice_id": voice_id}
         if self.tts_client.enabled:
@@ -431,9 +431,9 @@ class DramaToolGateway:
         base["status"] = "stub"
         return base
 
-    def text_to_image(self, prompt: str, ref_assets: list = None,
-                      out_path: str = None, seed: int = None,
-                      ref_image: str = None, lora: str | None = None,
+    def text_to_image(self, prompt: str, ref_assets: list | None = None,
+                      out_path: str | None = None, seed: int | None = None,
+                      ref_image: str | None = None, lora: str | None = None,
                       ipa_weight: float = 0.85) -> dict:
         """文生图（关键帧生成；ComfyUI/SDXL，经网关标签路由 preview/quality）
 
@@ -556,7 +556,7 @@ class DramaStageAdapter:
 
     # ---------------- 阶段状态机 ----------------
     def _update_state(self, stage: Stage, status: StageStatus,
-                      qc_score: float = None):
+                      qc_score: float | None = None):
         st = self.stage_state[stage]
         st.update({"status": status.value, "updated_at": time.strftime("%H:%M:%S"),
                    "attempts": st["attempts"] + 1})
