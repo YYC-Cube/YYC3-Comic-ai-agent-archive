@@ -5,6 +5,11 @@
 # v1.1 变更（2026-09-26）：DramaToolGateway.image_to_video 由 stub 替换为经
 #       YYC3-MiniMax-H3 agent 网关真实调用（HA：未配置/不可达自动回落 stub，
 #       本地调试链路永不断流）；新增 H3VisionClient（仅标准库，零新依赖）
+# v1.3 变更（2026-10-02）：IPAdapter 身份锚定双档位接线（HANDOFF 37 轮用户决策）——
+#       默认 plus_face 档不变（PLUS FACE w0.15 + LoRA v2 组合，mean 0.8672 达标
+#       生产锚定）；新增 faceid 档（IPAdapterFaceID PlusV2，min 0.8036 全实验
+#       冠军，防最差帧场景），经 ipa_profile 参数或 COMFYUI_IPA_PROFILE 环境变量
+#       切换，缺省行为零变更（评测先行纪律：离线 4 种子留证达标后方接线）
 # 对齐文档：
 #   - docs/YYC3-03-AI漫剧智能体编排方案.md §2.3（漫剧×ReAct-C 九步映射）
 #   - docs/YYC3-AI-Family-Comic-Drama-Agent/YYC3-AI-Family-Agent-全量闭环架构总纲.md §6
@@ -201,6 +206,8 @@ class ComfyUIClient:
         self.model = os.getenv("COMFYUI_MODEL", "sd_xl_base_1.0.safetensors")
         self.timeout = int(os.getenv("COMFYUI_TIMEOUT", "300"))
         self.poll_interval = float(os.getenv("COMFYUI_POLL_INTERVAL", "1.0"))
+        # IPAdapter 身份锚定档位（plus_face=生产默认；faceid=FaceID PlusV2 备选）
+        self.ipa_profile = os.getenv("COMFYUI_IPA_PROFILE", "plus_face")
         self._allowed_hosts = set()
         self._validate_base()
 
@@ -233,15 +240,23 @@ class ComfyUIClient:
     def _workflow(self, prompt: str, negative: str, width: int = 1024,
                   height: int = 1024, seed: int | None = None,
                   ref_image: str | None = None, lora: str | None = None,
-                  ipa_weight: float = 0.85) -> dict:
+                  ipa_weight: float = 0.85, ipa_profile: str = "plus_face",
+                  ipa_faceidv2: float = 3.0) -> dict:
         """标准 SD API 最小工作流（真实 ComfyUI 可直接执行）
 
         :param ref_image: IPAdapter 参考图文件名（须位于 ComfyUI/input/）；
-                          提供时启用 PLUS FACE 人脸身份锚定（IPAdapterUnifiedLoader）
+                          提供时启用身份锚定（档位由 ipa_profile 决定）
         :param lora: LoRA 文件名（ComfyUI/models/loras/ 内；提供时插入 LoraLoader，
                      model/clip 全链注入——M3 二轮 combo 实证 w=0.15 最优）
         :param ipa_weight: IPAdapter 权重（默认 0.85 历史口径；combo 实证 0.85 为
-                           负交互区，LoRA 组合时生产口径取 0.15）
+                           负交互区，LoRA 组合时生产口径取 0.15；faceid 档评测
+                           冠军配置同为 0.15）
+        :param ipa_profile: 身份锚定档位——
+                            "plus_face"：PLUS FACE 预设（生产默认，mean 口径锚定）；
+                            "faceid"：FaceID PlusV2（min 0.8036 防最差帧备选，
+                            须 ip-adapter-faceid-plusv2_sd15.bin + 配套 lora 已落
+                            models/ipadapter 与 models/loras）
+        :param ipa_faceidv2: faceid 档 weight_faceidv2（评测冠军配置 fv3.0）
         """
         sampler = {"class_type": "KSampler", "inputs": {
             "seed": seed if seed is not None else int(time.time()) % (2 ** 31),
@@ -272,28 +287,47 @@ class ComfyUIClient:
             wf["7"]["inputs"]["clip"] = ["13", 1]
             sampler["inputs"]["model"] = ["13", 0]
         if ref_image:
-            # IPAdapter Plus：身份锚定（PLUS FACE 预设，无需训练即可复用角色面部特征）
             ipa_model_src = ["13", 0] if lora else ["4", 0]
-            wf["10"] = {"class_type": "IPAdapterUnifiedLoader", "inputs": {
-                "model": ipa_model_src, "preset": "PLUS FACE (portraits)"}}
-            wf["11"] = {"class_type": "LoadImage", "inputs": {"image": ref_image}}
-            wf["12"] = {"class_type": "IPAdapter", "inputs": {
-                "model": ["10", 0], "ipadapter": ["10", 1], "image": ["11", 0],
-                "weight": ipa_weight, "start_at": 0.0, "end_at": 0.9,
-                "weight_type": "standard"}}
+            if ipa_profile == "faceid":
+                # FaceID PlusV2 档（min 稳定度备选）：统一装载器自动装配配套 lora
+                # （lora_strength 0.6），IPAdapterFaceID 逐参与离线评测冠军配置
+                # 一致（w0.15/fv3.0/linear/concat/V only，G4-20261002 留证）
+                wf["10"] = {"class_type": "IPAdapterUnifiedLoaderFaceID", "inputs": {
+                    "model": ipa_model_src, "preset": "FACEID PLUS V2",
+                    "lora_strength": 0.6, "provider": "CPU"}}
+                wf["11"] = {"class_type": "LoadImage", "inputs": {"image": ref_image}}
+                wf["12"] = {"class_type": "IPAdapterFaceID", "inputs": {
+                    "model": ["10", 0], "ipadapter": ["10", 1], "image": ["11", 0],
+                    "weight": ipa_weight, "weight_faceidv2": ipa_faceidv2,
+                    "weight_type": "linear", "combine_embeds": "concat",
+                    "start_at": 0.0, "end_at": 1.0, "embeds_scaling": "V only"}}
+            else:
+                # PLUS FACE 档（生产默认）：脸区域身份嵌入，mean 口径达标锚定
+                wf["10"] = {"class_type": "IPAdapterUnifiedLoader", "inputs": {
+                    "model": ipa_model_src, "preset": "PLUS FACE (portraits)"}}
+                wf["11"] = {"class_type": "LoadImage", "inputs": {"image": ref_image}}
+                wf["12"] = {"class_type": "IPAdapter", "inputs": {
+                    "model": ["10", 0], "ipadapter": ["10", 1], "image": ["11", 0],
+                    "weight": ipa_weight, "start_at": 0.0, "end_at": 0.9,
+                    "weight_type": "standard"}}
             wf["3"]["inputs"]["model"] = ["12", 0]
         return wf
 
     def generate_image(self, prompt: str, out_path: str,
                        negative: str = "", width: int = 1024, height: int = 1024,
                        seed: int | None = None, ref_image: str | None = None,
-                       lora: str | None = None, ipa_weight: float = 0.85) -> dict:
+                       lora: str | None = None, ipa_weight: float = 0.85,
+                       ipa_profile: str | None = None,
+                       ipa_faceidv2: float = 3.0) -> dict:
         """提交文生图任务并轮询取回产物（bytes 落 out_path）
 
         :param seed: 固定种子（身份锁定重生成用）；缺省按时间随机
         :param ref_image: IPAdapter 参考图文件名（ComfyUI/input/ 内；身份锚定）
         :param lora: LoRA 文件名（ComfyUI/models/loras/ 内；combo 生产配置）
         :param ipa_weight: IPAdapter 权重（combo 实证 LoRA 组合时 0.15 最优）
+        :param ipa_profile: 身份锚定档位（plus_face/faceid）；缺省读
+                            COMFYUI_IPA_PROFILE 环境变量，再缺省 plus_face
+        :param ipa_faceidv2: faceid 档 weight_faceidv2（评测冠军配置 fv3.0）
         """
         import json as _json
         import urllib.parse as _parse
@@ -306,10 +340,10 @@ class ComfyUIClient:
         assert (u.hostname or "").lower() in self._allowed_hosts, "SSRF 防护：主机不在白名单"
 
         client_id = _uuid.uuid4().hex
-        body = _json.dumps({"prompt": self._workflow(prompt, negative, width, height,
-                                                     seed, ref_image, lora,
-                                                     ipa_weight),
-                            "client_id": client_id}).encode()
+        body = _json.dumps({"prompt": self._workflow(
+            prompt, negative, width, height, seed, ref_image, lora,
+            ipa_weight, ipa_profile or self.ipa_profile, ipa_faceidv2),
+            "client_id": client_id}).encode()
         req = _rq.Request(f"{self.base}/prompt", data=body,
                           headers={"Content-Type": "application/json"})
         with _rq.urlopen(req, timeout=30) as resp:
@@ -434,7 +468,8 @@ class DramaToolGateway:
     def text_to_image(self, prompt: str, ref_assets: list | None = None,
                       out_path: str | None = None, seed: int | None = None,
                       ref_image: str | None = None, lora: str | None = None,
-                      ipa_weight: float = 0.85) -> dict:
+                      ipa_weight: float = 0.85, ipa_profile: str | None = None,
+                      ipa_faceidv2: float = 3.0) -> dict:
         """文生图（关键帧生成；ComfyUI/SDXL，经网关标签路由 preview/quality）
 
         :param out_path: 产物落盘路径（缺省 /tmp/yyc3_t2i_<ts>.png）
@@ -442,6 +477,8 @@ class DramaToolGateway:
         :param ref_image: IPAdapter 参考图文件名（ComfyUI/input/ 内；身份锚定）
         :param lora: LoRA 文件名（ComfyUI/models/loras/ 内；combo 生产配置透传）
         :param ipa_weight: IPAdapter 权重（combo 实证 LoRA 组合时 0.15 最优）
+        :param ipa_profile: 身份锚定档位（plus_face 默认/faceid 备选，透传客户端）
+        :param ipa_faceidv2: faceid 档 weight_faceidv2（评测冠军配置 fv3.0）
         :return: {"status": "ok|stub|stub_fallback", "image_path"(ok 时), ...}
         """
         base = {"task_type": "text_to_image",
@@ -452,7 +489,9 @@ class DramaToolGateway:
                     out_path = f"/tmp/yyc3_t2i_{int(time.time() * 1000)}.png"
                 result = self.comfy.generate_image(prompt, out_path, seed=seed,
                                                    ref_image=ref_image, lora=lora,
-                                                   ipa_weight=ipa_weight)
+                                                   ipa_weight=ipa_weight,
+                                                   ipa_profile=ipa_profile,
+                                                   ipa_faceidv2=ipa_faceidv2)
                 result.update(base)
                 return result
             except Exception as e:  # noqa: BLE001  生成失败回落桩（永不断流）
