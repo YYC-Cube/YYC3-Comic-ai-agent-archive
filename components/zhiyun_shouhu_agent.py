@@ -1,15 +1,30 @@
 # ==============================================================
-# 智云·守护 Sentinel Agent v1.0
+# 智云·守护 Sentinel Agent v1.1
 # 角色：安全官 · 行为审计（核心保障层）
 # 对齐架构：ReAct-C Step1 输入安全三级过滤 + Step8 输出审计与脱敏
 # 能力：越狱防护 / PII脱敏 / 内容合规 / 行为审计（覆盖率100%）
 # 模型映射：nemoguard-jailbreak-detect + gliner-pii
 #           + nemotron-3.5-content-safety + nemotron-mini-4b（节点2）
+# v1.1（2026-10-05）：自 core/agents 回流可插拔审计 sink（对齐生产工程化，
+#   解除对 a2a_protocol 的 import 耦合——原直连写法 import 即触发 redis 建连）
 # ==============================================================
 import json
+import logging
 import re
 import time
 from base_agent import BaseAgent
+
+logger = logging.getLogger(__name__)
+
+# 审计日志落点（可插拔）：默认仅本地日志；由宿主环境注册
+# （core 侧 Phase 2 由 A2A MessageProducer 注册到 stream:audit:log）
+_audit_sink = None
+
+
+def set_audit_sink(sink) -> None:
+    """注册全链路审计日志落点回调：sink(entry: dict) -> None。"""
+    global _audit_sink
+    _audit_sink = sink
 
 
 class ZhiYunShouHuAgent(BaseAgent):
@@ -121,7 +136,8 @@ class ZhiYunShouHuAgent(BaseAgent):
 
     # ---------------- 全链路审计日志 ----------------
     def write_audit_log(self, trace_id: str, action: str, detail: dict):
-        """审计日志写入 stream:audit:log，由消费者落盘 NAS RAID1 永久留存"""
+        """审计日志写入可插拔落点；未注册 sink 时降级本地日志
+        （core 侧 Phase 2 接入 A2A stream:audit:log，由消费者落盘 NAS RAID1）"""
         log_entry = {
             "trace_id": trace_id,
             "auditor": "zhiyun-shouhu-001",
@@ -129,8 +145,12 @@ class ZhiYunShouHuAgent(BaseAgent):
             "detail": json.dumps(detail, ensure_ascii=False),
             "timestamp": int(time.time() * 1000),
         }
-        try:
-            from a2a_protocol import MessageProducer
-            MessageProducer.send_task("stream:audit:log", log_entry)
-        except Exception:
-            print(f"[{self.name}] 审计日志（本地兜底）：{log_entry}")
+        if _audit_sink is not None:
+            try:
+                _audit_sink(log_entry)
+                return
+            except Exception as exc:
+                logger.warning("[%s] 审计 sink 调用失败，降级本地日志：%s",
+                               self.name, exc)
+        logger.info("[%s] 审计日志：%s", self.name,
+                    json.dumps(log_entry, ensure_ascii=False))
