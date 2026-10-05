@@ -10,6 +10,13 @@
 #       生产锚定）；新增 faceid 档（IPAdapterFaceID PlusV2，min 0.8036 全实验
 #       冠军，防最差帧场景），经 ipa_profile 参数或 COMFYUI_IPA_PROFILE 环境变量
 #       切换，缺省行为零变更（评测先行纪律：离线 4 种子留证达标后方接线）
+# v1.4 变更（2026-10-05）：SDXL 基模迁移阶段 3 接线（G4 §三十一/三十二）——新增
+#       instantid 档（DreamShaperXL_Lightning + sd-hero-xl LoRA + InstantID 三件套，
+#       冠军配置 lora_strength 0.6 × iid 0.6；离线 mean 0.9324/min 0.9265 + 生产域
+#       复验 mean 0.9349 全镜 ≥0.85 达标，SD15 生产域 100% 拒绝率问题终结）；
+#       采样随档切换 Lightning 蒸馏档（steps8/cfg1.8/sgm_uniform）；新增
+#       lora_strength 参数（默认 1.0 历史口径零变更）；plus_face/faceid 缺省
+#       行为零变更（评测先行纪律：生产域复验达标后方接线）
 # 对齐文档：
 #   - docs/YYC3-03-AI漫剧智能体编排方案.md §2.3（漫剧×ReAct-C 九步映射）
 #   - docs/YYC3-AI-Family-Comic-Drama-Agent/YYC3-AI-Family-Agent-全量闭环架构总纲.md §6
@@ -241,7 +248,8 @@ class ComfyUIClient:
                   height: int = 1024, seed: int | None = None,
                   ref_image: str | None = None, lora: str | None = None,
                   ipa_weight: float = 0.85, ipa_profile: str = "plus_face",
-                  ipa_faceidv2: float = 3.0) -> dict:
+                  ipa_faceidv2: float = 3.0,
+                  lora_strength: float = 1.0) -> dict:
         """标准 SD API 最小工作流（真实 ComfyUI 可直接执行）
 
         :param ref_image: IPAdapter 参考图文件名（须位于 ComfyUI/input/）；
@@ -250,13 +258,20 @@ class ComfyUIClient:
                      model/clip 全链注入——M3 二轮 combo 实证 w=0.15 最优）
         :param ipa_weight: IPAdapter 权重（默认 0.85 历史口径；combo 实证 0.85 为
                            负交互区，LoRA 组合时生产口径取 0.15；faceid 档评测
-                           冠军配置同为 0.15）
+                           冠军配置同为 0.15；instantid 档冠军配置 0.6）
         :param ipa_profile: 身份锚定档位——
                             "plus_face"：PLUS FACE 预设（生产默认，mean 口径锚定）；
                             "faceid"：FaceID PlusV2（min 0.8036 防最差帧备选，
                             须 ip-adapter-faceid-plusv2_sd15.bin + 配套 lora 已落
-                            models/ipadapter 与 models/loras）
+                            models/ipadapter 与 models/loras）；
+                            "instantid"：SDXL InstantID 档（v1.4，阶段 3 接线：
+                            DreamShaperXL_Lightning + sd-hero-xl LoRA + InstantID，
+                            生产域复验 mean 0.9349 全镜 ≥0.85 达标，G4-20261005
+                            留证；须 DSXL ckpt + models/instantid/ip-adapter.bin +
+                            controlnet/instantid/ + insightface antelopev2 已落位）
         :param ipa_faceidv2: faceid 档 weight_faceidv2（评测冠军配置 fv3.0）
+        :param lora_strength: LoRA 强度（默认 1.0 历史口径零变更；instantid 档
+                            冠军配置 0.6——G4 §三十一 网格峰值 lora0.6×iid0.6）
         """
         sampler = {"class_type": "KSampler", "inputs": {
             "seed": seed if seed is not None else int(time.time()) % (2 ** 31),
@@ -264,6 +279,10 @@ class ComfyUIClient:
             "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0,
             "model": ["4", 0], "positive": ["6", 0],
             "negative": ["7", 0], "latent_image": ["5", 0]}}
+        if ipa_profile == "instantid":
+            # Lightning 蒸馏档采样（instantid 档内在要求：25步/cfg7 会过曝；
+            # 与阶段 1/2/3 评测同参，评测先行纪律锚定）
+            sampler["inputs"].update(steps=8, cfg=1.8, scheduler="sgm_uniform")
         wf = {
             "3": sampler,
             "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": self.model}},
@@ -281,36 +300,64 @@ class ComfyUIClient:
         if lora:
             # LoRA 全链注入（KSampler 与 CLIP 编码均生效；combo 生产配置第一杠杆）
             wf["13"] = {"class_type": "LoraLoader", "inputs": {
-                "lora_name": lora, "strength_model": 1.0, "strength_clip": 1.0,
+                "lora_name": lora, "strength_model": lora_strength,
+                "strength_clip": lora_strength,
                 "model": ["4", 0], "clip": ["4", 1]}}
             wf["6"]["inputs"]["clip"] = ["13", 1]
             wf["7"]["inputs"]["clip"] = ["13", 1]
             sampler["inputs"]["model"] = ["13", 0]
         if ref_image:
-            ipa_model_src = ["13", 0] if lora else ["4", 0]
-            if ipa_profile == "faceid":
-                # FaceID PlusV2 档（min 稳定度备选）：统一装载器自动装配配套 lora
-                # （lora_strength 0.6），IPAdapterFaceID 逐参与离线评测冠军配置
-                # 一致（w0.15/fv3.0/linear/concat/V only，G4-20261002 留证）
-                wf["10"] = {"class_type": "IPAdapterUnifiedLoaderFaceID", "inputs": {
-                    "model": ipa_model_src, "preset": "FACEID PLUS V2",
-                    "lora_strength": 0.6, "provider": "CPU"}}
+            if ipa_profile == "instantid":
+                # InstantID 档（v1.4，SDXL 生产域达标）：三件套装载
+                # （ip-adapter.bin / instantid controlnet / antelopev2），
+                # 工作流与 run_sdxl_combo_sweep 冠军档逐参一致（评测同构性最强证明）
+                wf["31"] = {"class_type": "InstantIDModelLoader",
+                            "inputs": {"instantid_file": "ip-adapter.bin"}}
+                wf["38"] = {"class_type": "InstantIDFaceAnalysis",
+                            "inputs": {"provider": "CPU"}}
+                wf["16"] = {"class_type": "ControlNetLoader",
+                            "inputs": {"control_net_name":
+                                       "instantid/controlnet.safetensors"}}
                 wf["11"] = {"class_type": "LoadImage", "inputs": {"image": ref_image}}
-                wf["12"] = {"class_type": "IPAdapterFaceID", "inputs": {
-                    "model": ["10", 0], "ipadapter": ["10", 1], "image": ["11", 0],
-                    "weight": ipa_weight, "weight_faceidv2": ipa_faceidv2,
-                    "weight_type": "linear", "combine_embeds": "concat",
-                    "start_at": 0.0, "end_at": 1.0, "embeds_scaling": "V only"}}
+                wf["60"] = {"class_type": "ApplyInstantID", "inputs": {
+                    "instantid": ["31", 0], "insightface": ["38", 0],
+                    "control_net": ["16", 0], "image": ["11", 0],
+                    "model": sampler["inputs"]["model"],
+                    "positive": ["6", 0], "negative": ["7", 0],
+                    "weight": ipa_weight, "start_at": 0.0, "end_at": 1.0}}
+                sampler["inputs"]["model"] = ["60", 0]
+                sampler["inputs"]["positive"] = ["60", 1]
+                sampler["inputs"]["negative"] = ["60", 2]
             else:
-                # PLUS FACE 档（生产默认）：脸区域身份嵌入，mean 口径达标锚定
-                wf["10"] = {"class_type": "IPAdapterUnifiedLoader", "inputs": {
-                    "model": ipa_model_src, "preset": "PLUS FACE (portraits)"}}
-                wf["11"] = {"class_type": "LoadImage", "inputs": {"image": ref_image}}
-                wf["12"] = {"class_type": "IPAdapter", "inputs": {
-                    "model": ["10", 0], "ipadapter": ["10", 1], "image": ["11", 0],
-                    "weight": ipa_weight, "start_at": 0.0, "end_at": 0.9,
-                    "weight_type": "standard"}}
-            wf["3"]["inputs"]["model"] = ["12", 0]
+                ipa_model_src = ["13", 0] if lora else ["4", 0]
+                if ipa_profile == "faceid":
+                    # FaceID PlusV2 档（min 稳定度备选）：统一装载器自动装配配套
+                    # lora（lora_strength 0.6），IPAdapterFaceID 逐参与离线评测
+                    # 冠军配置一致（w0.15/fv3.0/linear/concat/V only，G4-20261002）
+                    wf["10"] = {"class_type": "IPAdapterUnifiedLoaderFaceID",
+                                "inputs": {"model": ipa_model_src,
+                                           "preset": "FACEID PLUS V2",
+                                           "lora_strength": 0.6, "provider": "CPU"}}
+                    wf["11"] = {"class_type": "LoadImage",
+                                "inputs": {"image": ref_image}}
+                    wf["12"] = {"class_type": "IPAdapterFaceID", "inputs": {
+                        "model": ["10", 0], "ipadapter": ["10", 1],
+                        "image": ["11", 0],
+                        "weight": ipa_weight, "weight_faceidv2": ipa_faceidv2,
+                        "weight_type": "linear", "combine_embeds": "concat",
+                        "start_at": 0.0, "end_at": 1.0, "embeds_scaling": "V only"}}
+                else:
+                    # PLUS FACE 档（生产默认）：脸区域身份嵌入，mean 口径达标锚定
+                    wf["10"] = {"class_type": "IPAdapterUnifiedLoader", "inputs": {
+                        "model": ipa_model_src, "preset": "PLUS FACE (portraits)"}}
+                    wf["11"] = {"class_type": "LoadImage",
+                                "inputs": {"image": ref_image}}
+                    wf["12"] = {"class_type": "IPAdapter", "inputs": {
+                        "model": ["10", 0], "ipadapter": ["10", 1],
+                        "image": ["11", 0],
+                        "weight": ipa_weight, "start_at": 0.0, "end_at": 0.9,
+                        "weight_type": "standard"}}
+                wf["3"]["inputs"]["model"] = ["12", 0]
         return wf
 
     def generate_image(self, prompt: str, out_path: str,
@@ -318,16 +365,20 @@ class ComfyUIClient:
                        seed: int | None = None, ref_image: str | None = None,
                        lora: str | None = None, ipa_weight: float = 0.85,
                        ipa_profile: str | None = None,
-                       ipa_faceidv2: float = 3.0) -> dict:
+                       ipa_faceidv2: float = 3.0,
+                       lora_strength: float = 1.0) -> dict:
         """提交文生图任务并轮询取回产物（bytes 落 out_path）
 
         :param seed: 固定种子（身份锁定重生成用）；缺省按时间随机
         :param ref_image: IPAdapter 参考图文件名（ComfyUI/input/ 内；身份锚定）
         :param lora: LoRA 文件名（ComfyUI/models/loras/ 内；combo 生产配置）
-        :param ipa_weight: IPAdapter 权重（combo 实证 LoRA 组合时 0.15 最优）
-        :param ipa_profile: 身份锚定档位（plus_face/faceid）；缺省读
+        :param ipa_weight: IPAdapter 权重（combo 实证 LoRA 组合时 0.15 最优；
+                           instantid 档冠军配置 0.6）
+        :param ipa_profile: 身份锚定档位（plus_face/faceid/instantid）；缺省读
                             COMFYUI_IPA_PROFILE 环境变量，再缺省 plus_face
         :param ipa_faceidv2: faceid 档 weight_faceidv2（评测冠军配置 fv3.0）
+        :param lora_strength: LoRA 强度（默认 1.0 历史口径零变更；
+                              instantid 档冠军配置 0.6）
         """
         import json as _json
         import urllib.parse as _parse
@@ -342,7 +393,8 @@ class ComfyUIClient:
         client_id = _uuid.uuid4().hex
         body = _json.dumps({"prompt": self._workflow(
             prompt, negative, width, height, seed, ref_image, lora,
-            ipa_weight, ipa_profile or self.ipa_profile, ipa_faceidv2),
+            ipa_weight, ipa_profile or self.ipa_profile, ipa_faceidv2,
+            lora_strength),
             "client_id": client_id}).encode()
         req = _rq.Request(f"{self.base}/prompt", data=body,
                           headers={"Content-Type": "application/json"})
@@ -469,16 +521,19 @@ class DramaToolGateway:
                       out_path: str | None = None, seed: int | None = None,
                       ref_image: str | None = None, lora: str | None = None,
                       ipa_weight: float = 0.85, ipa_profile: str | None = None,
-                      ipa_faceidv2: float = 3.0) -> dict:
+                      ipa_faceidv2: float = 3.0,
+                      lora_strength: float = 1.0) -> dict:
         """文生图（关键帧生成；ComfyUI/SDXL，经网关标签路由 preview/quality）
 
         :param out_path: 产物落盘路径（缺省 /tmp/yyc3_t2i_<ts>.png）
         :param seed: 固定种子（身份锁定重生成；缺省随机）
         :param ref_image: IPAdapter 参考图文件名（ComfyUI/input/ 内；身份锚定）
         :param lora: LoRA 文件名（ComfyUI/models/loras/ 内；combo 生产配置透传）
-        :param ipa_weight: IPAdapter 权重（combo 实证 LoRA 组合时 0.15 最优）
-        :param ipa_profile: 身份锚定档位（plus_face 默认/faceid 备选，透传客户端）
+        :param ipa_weight: IPAdapter 权重（combo 实证 LoRA 组合时 0.15 最优；
+                           instantid 档冠军配置 0.6）
+        :param ipa_profile: 身份锚定档位（plus_face 默认/faceid/instantid，透传）
         :param ipa_faceidv2: faceid 档 weight_faceidv2（评测冠军配置 fv3.0）
+        :param lora_strength: LoRA 强度（默认 1.0 零变更；instantid 档冠军 0.6）
         :return: {"status": "ok|stub|stub_fallback", "image_path"(ok 时), ...}
         """
         base = {"task_type": "text_to_image",
@@ -491,7 +546,8 @@ class DramaToolGateway:
                                                    ref_image=ref_image, lora=lora,
                                                    ipa_weight=ipa_weight,
                                                    ipa_profile=ipa_profile,
-                                                   ipa_faceidv2=ipa_faceidv2)
+                                                   ipa_faceidv2=ipa_faceidv2,
+                                                   lora_strength=lora_strength)
                 result.update(base)
                 return result
             except Exception as e:  # noqa: BLE001  生成失败回落桩（永不断流）
