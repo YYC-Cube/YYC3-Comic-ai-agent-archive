@@ -1,0 +1,37 @@
+# ==============================================================
+# agent_quality_rules.yaml — 格物·宗师质检规则（外置规则层 v1）
+# 决议：YYC3-72 M1 决议 A2 音频码率基线（2026-10-05，甲方案）
+# 实态适配（2026-10-05 审核修订）：
+#   ① 阈值带 AAC VBR 容差——六集三版 12 产物实测 127,295-128,578 bps，
+#     9/12 低于 128,000：严格 128000 阈值会误杀 → 基线 120k / 高音质 184k
+#   ② 当前 CLI 范式（run_quality_review.py 无状态执行）天然热生效，
+#     本 YAML 为 Agent 化阶段二的规则外置层（热重载方案见 YYC3-72 §五）
+#   ③ 豁免 tag 对齐产线实态：存量三版资产（_full/_v916_native/_vertical）
+# ==============================================================
+A2:
+  name: 音频码率合规校验
+  enable: true
+  description: 分层校验 AAC 音频码率，区分基础语音漫剧 / 高音质典藏分支
+  rule_version: m1_final_20261005
+  default_threshold:
+    codec: aac
+    bitrate_min: 120000   # 目标 128k，AAC VBR 容差 -6.25%（实测下界 127,295）
+  high_quality_threshold:
+    codec: aac
+    bitrate_min: 184000   # 目标 192k，同例容差
+  condition_switch:
+    batch_flag: audio_high_quality   # batches schema v2.1 字段（boolean）
+    # 逻辑：batches.audio_high_quality=true → high_quality_threshold，
+    #       否则 default_threshold；CLI 单集复评等价入口 --audio-hq
+  pass_message: "A2音频码率校验通过"
+  fail_message: "A2音频码率低于阈值，不满足本批次音频规范"
+  exempt:
+    # M1 存量豁免：六集三版成片按基线校验即全过（实测 127.3k-128.6k），不触发重渲
+    tag: legacy_m1_assets
+    applies_to: ["sdxl-prod-001", "sdxl-prod-002", "sdxl-prod-003",
+                 "sdxl-prod-004", "sdxl-prod-005", "sdxl-prod-006"]
+  audit:
+    log_bitrate_value: true
+    log_rule_used: true
+    persist_trace_id: true
+    # 实态注记：NAS RAID 就绪前审计落 docs/attachments + git（/mnt/nas/manju/ 为目标态）
