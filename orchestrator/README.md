@@ -9,6 +9,10 @@
 
 ## 定位
 
+**TS 编排参考实现**（YYC3-64 裁定 · 选项 A，2026-10-05 批复）：双编排引擎并存裁决中，
+本包保留为参考实现；`conductor` 降级为 DAG 声明格式参考（见其 README 顶部指引）。
+生产链编排 = `components/ai_family_orchestrator.py`（Python），本包与 conductor 均不在生产链。
+
 编排层包：`目标 → 分解 → 调度 → 并行执行 → 汇总`，事件驱动。
 依赖 `@yyc3/agent-runtime`（仅类型，弱耦合）。
 
