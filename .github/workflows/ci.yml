@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Validate repository metadata and portal
+        run: |
+          test -s public/CNAME
+          test -s site/index.html
+          grep -qx 'agent-archive.yyc3.top' public/CNAME
+          find . -maxdepth 2 -name package.json -not -path './node_modules/*' -print0 | xargs -0 -n1 python3 -m json.tool >/dev/null
+      - name: Check TypeScript syntax of standalone orchestrator files
+        run: |
+          node --experimental-strip-types --check orchestrator/scheduler.ts
+          node --experimental-strip-types --check orchestrator/dgx_balancer.ts
